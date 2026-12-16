@@ -7,7 +7,8 @@
 - Optional removal of the landing slowdown and of the damage slowdown, both off by default.
 - Low gravity per player with `!lowgrav` and `!normal`, kept after dying.
 - `!scout` with a limit per life; the scout replaces the primary weapon.
-- Checkpoints with `!s` and `!t`: you arrive standing still, and crouched if the checkpoint was saved crouched.
+- Checkpoints with `!s` and `!t`: you arrive standing still, and crouched if the checkpoint was saved crouched. A checkpoint survives a reconnect on the same map.
+- Optional noblock (`sm_bhop_noblock`), on by default.
 - `!bhop` and `!bhophelp` menus.
 - Per-command cooldown against spam (`sm_bhop_cooldown`, 2 seconds); `!s` and `!t` have none.
 - Map prefix filter (`sm_bhop_map_prefixes`, `bhop_` by default): on other maps the plugin is completely off.

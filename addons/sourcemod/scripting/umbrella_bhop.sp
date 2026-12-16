@@ -39,6 +39,11 @@
 #define CHAT_PREFIX "\x04[Bhop]:\x01 "
 
 #define SLOT_PRIMARY 0
+
+/* Collision groups: noblock uses the same one as Bhop 1.2b and the usual
+ * noblock plugins, and players go back to the normal player group. */
+#define COLLISION_NOBLOCK 2 /* COLLISION_GROUP_DEBRIS_TRIGGER */
+#define COLLISION_PLAYER  5 /* COLLISION_GROUP_PLAYER */
 #define NEVER_USED -100000.0 /* far enough back that no cooldown applies */
 
 /* Commands with a cooldown. !s and !t have none. */
@@ -73,6 +78,7 @@ ConVar g_cvGravity;
 ConVar g_cvGravityValue;
 ConVar g_cvMaxScout;
 ConVar g_cvCooldown;
+ConVar g_cvNoBlock;
 ConVar g_cvVersion;
 ConVar g_cvScoutAmmoMax; /* ammo_762mm_max, from the game */
 
@@ -83,6 +89,7 @@ char g_sMap[PLATFORM_MAX_PATH];
 char g_sPrefixes[MAX_PREFIXES][MAX_PREFIX_LENGTH];
 int  g_iPrefixCount;
 
+bool g_bNoBlocked[MAXPLAYERS + 1];  /* this plugin put the player in noblock */
 bool g_bLowGrav[MAXPLAYERS + 1];      /* chose low gravity; also who gets normal gravity back */
 bool g_bReminded[MAXPLAYERS + 1];     /* already got the !bhop reminder on this map */
 bool g_bSpawnPending[MAXPLAYERS + 1]; /* spawn check already requested for the next frame */
@@ -94,6 +101,10 @@ float g_vCheckpoint[MAXPLAYERS + 1][3];
 
 float g_fLastUse[MAXPLAYERS + 1][CD_COUNT]; /* engine time of the last use that got past the cooldown */
 bool  g_bWarned[MAXPLAYERS + 1][CD_COUNT];  /* already told to wait during this cooldown */
+
+/* Checkpoints of players who disconnected, by SteamID, until the map changes:
+ * {x, y, z, crouched}. */
+StringMap g_smSaved;
 
 public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max)
 {
@@ -136,11 +147,13 @@ public void OnPluginStart()
 	g_cvCooldown = CreateConVar("sm_bhop_cooldown", "2",
 		"Seconds a player has to wait before using !scout, !lowgrav, !normal, !bhop, !bhophelp or a help menu explanation again (each on its own). !s and !t have no cooldown. 0 = no cooldown.",
 		_, true, 0.0, true, 10.0);
+	g_cvNoBlock = CreateConVar("sm_bhop_noblock", "1",
+		"Let alive players walk through each other (1) or not (0). Set it to 0 if another plugin already does noblock.",
+		_, true, 0.0, true, 1.0);
 
 	/* Options from Bhop 1.2b that were removed. They still exist so an old
 	 * bhop.plugin.cfg runs without "Unknown command" lines, but nothing
 	 * reads them and they are never written to a new config file. */
-	CreateConVar("sm_bhop_noblock", "0", "Removed in Umbrella Bhop: ignored.", FCVAR_DONTRECORD);
 	CreateConVar("sm_bhop_autobhop", "0", "Removed in Umbrella Bhop (use sv_autobunnyhopping): ignored.", FCVAR_DONTRECORD);
 	CreateConVar("sm_bhop_msg_show", "0", "Removed in Umbrella Bhop: ignored.", FCVAR_DONTRECORD);
 
@@ -160,6 +173,9 @@ public void OnPluginStart()
 	g_cvMapPrefixes.AddChangeHook(OnActiveCvarChanged);
 	g_cvGravity.AddChangeHook(OnGravityCvarChanged);
 	g_cvGravityValue.AddChangeHook(OnGravityCvarChanged);
+	g_cvNoBlock.AddChangeHook(OnNoBlockCvarChanged);
+
+	g_smSaved = new StringMap();
 
 	RegConsoleCmd("sm_scout", Cmd_Scout, "Get a scout");
 	RegConsoleCmd("sm_s", Cmd_Save, "Save a checkpoint");
@@ -188,6 +204,7 @@ public void OnPluginStart()
 public void OnPluginEnd()
 {
 	RestoreGravityAll();
+	RestoreNoBlockAll();
 }
 
 public void OnAllPluginsLoaded()
@@ -225,6 +242,7 @@ public void OnClientPutInServer(int client)
 
 void ResetClient(int client)
 {
+	g_bNoBlocked[client]    = false;
 	g_bLowGrav[client]      = false;
 	g_bReminded[client]     = false;
 	g_bSpawnPending[client] = false;
@@ -271,6 +289,9 @@ public void OnMapStart()
 		}
 	}
 
+	/* Checkpoints saved from disconnected players belong to the last map. */
+	g_smSaved.Clear();
+
 	/* Nothing was applied on this map yet, so there is nothing to undo. */
 	ParsePrefixes();
 	g_bActive = g_cvEnabled.BoolValue && IsMapEnabled();
@@ -284,6 +305,9 @@ public void OnConfigsExecuted()
 	/* server.cfg and bhop.plugin.cfg have run: these are the values for this map. */
 	ParsePrefixes();
 	UpdateActive();
+
+	/* After a late load, players who are already alive get noblock now. */
+	ApplyNoBlockAll();
 }
 
 void OnActiveCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
@@ -303,8 +327,14 @@ void UpdateActive()
 		/* Fall damage and slowdowns check g_bActive every time, so only
 		 * the gravity has to be put back. Low gravity choices are dropped. */
 		RestoreGravityAll();
+		RestoreNoBlockAll();
 	}
+	bool becameActive = !g_bActive && active;
 	g_bActive = active;
+	if (becameActive)
+	{
+		ApplyNoBlockAll();
+	}
 }
 
 void ParsePrefixes()
@@ -390,6 +420,10 @@ void OnPlayerAppeared(int client)
 	{
 		return;
 	}
+
+	/* Off also clears a mark left from before the option was turned off
+	 * while this player was dead. */
+	SetNoBlock(client, g_cvNoBlock.IntValue != 0);
 
 	if (g_bLowGrav[client])
 	{
@@ -956,4 +990,102 @@ int MenuHandler_Help(Menu menu, MenuAction action, int client, int item)
 		ShowHelpMenu(client);
 	}
 	return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Noblock                                                                   */
+/* ------------------------------------------------------------------------- */
+
+void SetNoBlock(int client, bool on)
+{
+	if (on)
+	{
+		SetEntProp(client, Prop_Data, "m_CollisionGroup", COLLISION_NOBLOCK);
+		g_bNoBlocked[client] = true;
+	}
+	else if (g_bNoBlocked[client])
+	{
+		/* Only players this plugin put in noblock get their collision back. */
+		SetEntProp(client, Prop_Data, "m_CollisionGroup", COLLISION_PLAYER);
+		g_bNoBlocked[client] = false;
+	}
+}
+
+void ApplyNoBlockAll()
+{
+	bool on = g_bActive && g_cvNoBlock.IntValue != 0;
+	for (int client = 1; client <= MaxClients; client++)
+	{
+		/* Turning on: only alive players. Turning off: also the dead ones
+		 * this plugin marked, so nobody respawns still in noblock. */
+		if (IsClientInGame(client) && (IsPlayerAlive(client) || !on))
+		{
+			SetNoBlock(client, on);
+		}
+	}
+}
+
+void RestoreNoBlockAll()
+{
+	for (int client = 1; client <= MaxClients; client++)
+	{
+		if (g_bNoBlocked[client] && IsClientInGame(client))
+		{
+			SetNoBlock(client, false);
+		}
+		g_bNoBlocked[client] = false;
+	}
+}
+
+void OnNoBlockCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
+{
+	ApplyNoBlockAll();
+}
+
+/* ------------------------------------------------------------------------- */
+/* Checkpoints saved across a reconnect                                      */
+/* ------------------------------------------------------------------------- */
+
+/* Key for saving a player's checkpoint: their validated SteamID. Bots,
+ * players Steam hasn't validated and the shared LAN id get none. */
+bool GetSaveKey(int client, char[] key, int maxlen)
+{
+	if (IsFakeClient(client))
+	{
+		return false;
+	}
+	if (!GetClientAuthId(client, AuthId_Steam2, key, maxlen, true))
+	{
+		return false;
+	}
+	return !StrEqual(key, "STEAM_ID_LAN") && !StrEqual(key, "BOT");
+}
+
+public void OnClientDisconnect(int client)
+{
+	char key[64];
+	if (g_bHasCheckpoint[client] && GetSaveKey(client, key, sizeof(key)))
+	{
+		float data[4];
+		data[0] = g_vCheckpoint[client][0];
+		data[1] = g_vCheckpoint[client][1];
+		data[2] = g_vCheckpoint[client][2];
+		data[3] = g_bCheckpointDucked[client] ? 1.0 : 0.0;
+		g_smSaved.SetArray(key, data, sizeof(data));
+	}
+}
+
+public void OnClientAuthorized(int client, const char[] auth)
+{
+	char key[64];
+	float data[4];
+	if (GetSaveKey(client, key, sizeof(key)) && g_smSaved.GetArray(key, data, sizeof(data)))
+	{
+		g_vCheckpoint[client][0] = data[0];
+		g_vCheckpoint[client][1] = data[1];
+		g_vCheckpoint[client][2] = data[2];
+		g_bCheckpointDucked[client] = data[3] != 0.0;
+		g_bHasCheckpoint[client] = true;
+		g_smSaved.Remove(key);
+	}
 }
