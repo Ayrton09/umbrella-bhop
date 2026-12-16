@@ -1,0 +1,38 @@
+name: Compile
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download SourceMod 1.12
+        run: |
+          mkdir -p "$RUNNER_TEMP/sm"
+          archive=$(curl -sSfL "https://sm.alliedmods.net/smdrop/1.12/sourcemod-latest-linux")
+          echo "Using $archive"
+          curl -sSfL "https://sm.alliedmods.net/smdrop/1.12/$archive" | tar -xz -C "$RUNNER_TEMP/sm"
+
+      - name: Compile umbrella_bhop.sp
+        run: |
+          scripting="$RUNNER_TEMP/sm/addons/sourcemod/scripting"
+          chmod +x "$scripting/spcomp"
+          "$scripting/spcomp" \
+            -i "$scripting/include" \
+            -o "$RUNNER_TEMP/umbrella_bhop.smx" \
+            -E \
+            addons/sourcemod/scripting/umbrella_bhop.sp
+
+      - name: Upload plugin
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: umbrella_bhop.smx
+          path: ${{ runner.temp }}/umbrella_bhop.smx
